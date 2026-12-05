@@ -1,5 +1,5 @@
 # ONERADIO : redemande un serveur gratuit Oracle (A1 ou Micro) jusqu'à ce qu'une place se libère.
-# Tourne tout seul sur GitHub, en continu : un essai par minute ; chaque lancement dure 5 h 45 et le
+# Tourne tout seul sur GitHub, en continu : chaque serveur redemandé une fois par minute (une demande toutes les 30 s) ; chaque lancement dure 5 h 45 et le
 # suivant, déjà en attente (relance toutes les 30 min), prend le relais aussitôt.
 # Quand un serveur est obtenu : un « Issue » est créé (tu reçois un e-mail) et la recherche s'arrête.
 name: Chasse au serveur Oracle
@@ -162,21 +162,27 @@ jobs:
                   create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=sous_reseau.id, assign_public_ip=True),
                   metadata={"ssh_authorized_keys": cle_ssh}))
 
+          # Les demandes sont étalées : avec A1 + Micro et une pause de 60 s, une demande toutes les 30 s
+          # (chaque forme est donc essayée une fois par minute). Si Oracle demande de ralentir (429),
+          # on attend 2 min, puis 4, 8… jusqu'à 10 min, et on revient au rythme normal dès que ça repasse.
+          ECART = PAUSE / len(demandes)
+          frein = 0  # secondes d'attente supplémentaires imposées par Oracle
           tour = 0
           while True:
               tour += 1
-              attente = PAUSE + random.randint(0, max(5, PAUSE // 10))
               for details in demandes:
+                  attente = ECART + random.uniform(0, ECART / 10)
                   try:
                       inst = calcul.launch_instance(details).data
                       log(f"Place obtenue pour {details.display_name}, démarrage du serveur…")
                       terminer(inst)
                   except oci.exceptions.ServiceError as e:
                       if "capacity" in (e.message or "").lower():
-                          continue
-                      if e.status == 429:
-                          log("Oracle demande de ralentir : pause de 10 min.")
-                          attente = 600
+                          frein = 0
+                      elif e.status == 429:
+                          frein = min(600, max(120, frein * 2))
+                          log(f"Oracle demande de ralentir : pause de {frein // 60} min.")
+                          attente = frein
                       elif e.code == "LimitExceeded":
                           log(f"[ARRÊT] limite gratuite atteinte : {e.message}")
                           sys.exit(0)
@@ -186,13 +192,12 @@ jobs:
                   except Exception as e:  # coupure réseau, Mac en veille, etc.
                       log(f"[ERREUR] {e} (nouvel essai plus tard)")
                       attente = 300
-                  time.sleep(3)
+                  if args.duree_max and time.time() - DEBUT + attente > args.duree_max:
+                      log(f"Toujours complet après {tour} tours : la recherche reprendra au prochain lancement.")
+                      sys.exit(0)
+                  time.sleep(attente)
               if tour % max(1, 3600 // PAUSE) == 1:
-                  log(f"Tour {tour} : toujours complet, je réessaie toutes les {PAUSE} s.")
-              if args.duree_max and time.time() - DEBUT + attente > args.duree_max:
-                  log(f"Toujours complet après {tour} tours : la recherche reprendra au prochain lancement.")
-                  sys.exit(0)
-              time.sleep(attente)
+                  log(f"Tour {tour} : toujours complet, chaque serveur est redemandé toutes les {PAUSE} s.")
           PYEOF
 
       - name: Chercher un serveur
