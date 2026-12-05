@@ -1,0 +1,212 @@
+# ONERADIO : redemande un serveur gratuit Oracle (A1 ou Micro) jusqu'à ce qu'une place se libère.
+# Tourne tout seul sur GitHub, en continu : un essai par minute ; chaque lancement dure 5 h 45 et le
+# suivant, déjà en attente (relance toutes les 30 min), prend le relais aussitôt.
+# Quand un serveur est obtenu : un « Issue » est créé (tu reçois un e-mail) et la recherche s'arrête.
+name: Chasse au serveur Oracle
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: chasse
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  issues: write
+
+jobs:
+  chasse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Préparer
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_KEY: ${{ secrets.OCI_KEY }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          pip install -q oci
+          mkdir -p ~/.oci
+          { echo "[DEFAULT]"; echo "$OCI_CONFIG" | grep -E '^(user|fingerprint|tenancy|region)=' | tr -d '\r '; echo "key_file=$HOME/.oci/cle.pem"; } > ~/.oci/config
+          echo "$OCI_KEY" > ~/.oci/cle.pem
+          echo "$SSH_PUBLIC_KEY" > ~/cle_ssh.pub
+          chmod 600 ~/.oci/config ~/.oci/cle.pem
+          test "$(grep -c '=' ~/.oci/config)" -ge 5 || { echo "Le secret OCI_CONFIG est incomplet"; exit 1; }
+          cat > ~/chasse.py <<'PYEOF'
+          """Redemande un serveur gratuit Oracle jusqu'à ce qu'une place se libère.
+
+          Deux façons de le lancer :
+            - depuis le Mac (chasser_serveur.command) : cherche un A1 OU un Micro, s'arrête au premier obtenu ;
+                python serveur/chasse_a1.py --formes A1,Micro --cle ~/.ssh/oneradio.key.pub
+            - sur le serveur Micro, comme service « chasse-a1 » (chasse_a1.command) : cherche seulement un A1,
+              avec la même clé SSH que le Micro.
+          Il utilise la clé d'API rangée dans ~/.oci/config. Un essai par forme à chaque tour (toutes les 5 min par défaut, réglable avec --pause).
+          Résultat (adresse IP) écrit dans ~/a1_resultat.txt. Il ne crée jamais plus d'un serveur :
+          il vérifie d'abord qu'il n'existe pas déjà un serveur de la forme cherchée.
+          """
+          import argparse
+          import os
+          import random
+          import sys
+          import time
+          from pathlib import Path
+
+          import oci
+
+          FORMES = {
+              "A1": dict(forme="VM.Standard.A1.Flex", config=dict(ocpus=1, memory_in_gbs=6), nom="oneradio-a1"),
+              "Micro": dict(forme="VM.Standard.E2.1.Micro", config=None, nom="oneradio-micro"),
+          }
+          RESULTAT = Path.home() / "a1_resultat.txt"
+
+          arg = argparse.ArgumentParser()
+          arg.add_argument("--formes", default="A1")
+          arg.add_argument("--cle", default=str(Path.home() / ".ssh" / "authorized_keys"))
+          arg.add_argument("--duree-max", type=int, default=0, help="secondes avant d'abandonner (0 = jamais)")
+          arg.add_argument("--pause", type=int, default=300, help="secondes entre deux tours")
+          arg.add_argument("--discret", action="store_true", help="n'affiche ni IP ni réglages (journal public)")
+          args = arg.parse_args()
+          voulues = [FORMES[f.strip()] for f in args.formes.split(",")]
+          DEBUT = time.time()
+          PAUSE = args.pause  # secondes entre deux tours
+
+
+          def log(msg):
+              print(time.strftime("%d/%m %H:%M:%S"), msg, flush=True)
+
+
+          config = oci.config.from_file()
+          tenancy = config["tenancy"]
+          identite = oci.identity.IdentityClient(config)
+          calcul = oci.core.ComputeClient(config)
+          reseau = oci.core.VirtualNetworkClient(config)
+
+          compartiments = [tenancy] + [c.id for c in oci.pagination.list_call_get_all_results(
+              identite.list_compartments, tenancy, compartment_id_in_subtree=True, lifecycle_state="ACTIVE").data]
+
+
+          def existant():
+              formes = {v["forme"] for v in voulues}
+              for comp in compartiments:
+                  for i in oci.pagination.list_call_get_all_results(calcul.list_instances, comp).data:
+                      if i.shape in formes and i.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+                          return i
+              return None
+
+
+          def ip_publique(inst):
+              for att in calcul.list_vnic_attachments(inst.compartment_id, instance_id=inst.id).data:
+                  ip = reseau.get_vnic(att.vnic_id).data.public_ip
+                  if ip:
+                      return ip
+              return None
+
+
+          def terminer(inst):
+              inst = oci.wait_until(calcul, calcul.get_instance(inst.id), "lifecycle_state", "RUNNING",
+                                    max_wait_seconds=900).data
+              ip = ip_publique(inst)
+              RESULTAT.write_text(f"Serveur {inst.shape} obtenu le {time.strftime('%d/%m/%Y %H:%M')}\n"
+                                  f"Adresse IP : {ip}\nIP={ip}\n")
+              log(f"=== GAGNÉ ! Serveur {inst.display_name} créé" + ("" if args.discret else f", adresse IP : {ip}") + " ===")
+              sortie("obtenu", inst.display_name)
+              sys.exit(0)
+
+
+          def sortie(cle, valeur):
+              """Transmet le résultat à GitHub Actions (sans effet ailleurs)."""
+              if os.environ.get("GITHUB_OUTPUT"):
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                      f.write(f"{cle}={valeur}\n")
+
+
+          deja = existant()
+          if deja:
+              log(f"Un serveur {deja.display_name} ({deja.shape}) existe déjà : rien à faire.")
+              if args.discret:
+                  sortie("deja", deja.display_name)
+                  sys.exit(0)
+              terminer(deja)
+
+          # Réglages trouvés automatiquement
+          ad = identite.list_availability_domains(tenancy).data[0].name
+          sous_reseau = next((s for comp in compartiments for s in reseau.list_subnets(comp).data
+                              if not s.prohibit_public_ip_on_vnic and s.lifecycle_state == "AVAILABLE"), None)
+          if sous_reseau is None:
+              log("[ERREUR] aucun sous-réseau public trouvé : crée d'abord le réseau (VCN) comme dans le guide.")
+              sys.exit(1)
+          cle_ssh = Path(args.cle).expanduser().read_text().strip()
+
+          demandes = []
+          for v in voulues:
+              image = None
+              for version in ("24.04", "22.04"):
+                  imgs = calcul.list_images(tenancy, operating_system="Canonical Ubuntu", operating_system_version=version,
+                                            shape=v["forme"], sort_by="TIMECREATED", sort_order="DESC").data
+                  if imgs:
+                      image = imgs[0]
+                      break
+              log(f"{v['nom']} : prêt" if args.discret else
+                  f"{v['nom']} : {ad}, sous-réseau {sous_reseau.display_name}, image {image.display_name}")
+              demandes.append(oci.core.models.LaunchInstanceDetails(
+                  availability_domain=ad, compartment_id=sous_reseau.compartment_id, shape=v["forme"], display_name=v["nom"],
+                  shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(**v["config"]) if v["config"] else None,
+                  source_details=oci.core.models.InstanceSourceViaImageDetails(image_id=image.id),
+                  create_vnic_details=oci.core.models.CreateVnicDetails(subnet_id=sous_reseau.id, assign_public_ip=True),
+                  metadata={"ssh_authorized_keys": cle_ssh}))
+
+          tour = 0
+          while True:
+              tour += 1
+              attente = PAUSE + random.randint(0, max(5, PAUSE // 10))
+              for details in demandes:
+                  try:
+                      inst = calcul.launch_instance(details).data
+                      log(f"Place obtenue pour {details.display_name}, démarrage du serveur…")
+                      terminer(inst)
+                  except oci.exceptions.ServiceError as e:
+                      if "capacity" in (e.message or "").lower():
+                          continue
+                      if e.status == 429:
+                          log("Oracle demande de ralentir : pause de 10 min.")
+                          attente = 600
+                      elif e.code == "LimitExceeded":
+                          log(f"[ARRÊT] limite gratuite atteinte : {e.message}")
+                          sys.exit(0)
+                      else:
+                          log(f"[ERREUR] {e.status} {e.code} : {e.message}")
+                          attente = 600
+                  except Exception as e:  # coupure réseau, Mac en veille, etc.
+                      log(f"[ERREUR] {e} (nouvel essai plus tard)")
+                      attente = 300
+                  time.sleep(3)
+              if tour % max(1, 3600 // PAUSE) == 1:
+                  log(f"Tour {tour} : toujours complet, je réessaie toutes les {PAUSE} s.")
+              if args.duree_max and time.time() - DEBUT + attente > args.duree_max:
+                  log(f"Toujours complet après {tour} tours : la recherche reprendra au prochain lancement.")
+                  sys.exit(0)
+              time.sleep(attente)
+          PYEOF
+
+      - name: Chercher un serveur
+        id: chasse
+        run: python ~/chasse.py --formes A1,Micro --cle ~/cle_ssh.pub --duree-max 20700 --pause 60 --discret
+
+      - name: Prévenir (Issue) et arrêter la recherche
+        if: steps.chasse.outputs.obtenu || steps.chasse.outputs.deja
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOM: ${{ steps.chasse.outputs.obtenu }}
+        run: |
+          if [ -n "$NOM" ]; then
+            gh api repos/${{ github.repository }}/issues -f title="Serveur Oracle obtenu : $NOM" \
+              -f body="Le serveur $NOM a été créé. Ouvre la console Oracle (Compute > Instances) pour voir son adresse IP, puis lance envoyer_vers_serveur.command sur ton Mac."
+          fi
+          gh api -X PUT repos/${{ github.repository }}/actions/workflows/chasse.yml/disable
