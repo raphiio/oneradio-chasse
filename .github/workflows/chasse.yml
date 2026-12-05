@@ -1,6 +1,6 @@
 # ONERADIO : redemande un serveur gratuit Oracle (A1 ou Micro) jusqu'à ce qu'une place se libère.
-# Tourne tout seul sur GitHub, en continu : une demande toutes les 30 s (A1 et Micro en alternance), rythme
-# ralenti tout seul si Oracle le demande ; chaque lancement dure 5 h 45 et le
+# Tourne tout seul sur GitHub, en continu : une demande toutes les 2 min (A1 et Micro en alternance), rythme
+# ralenti tout seul si Oracle le demande, jamais réaccéléré ; chaque lancement dure 5 h 45 et le
 # suivant, déjà en attente (relance toutes les 30 min), prend le relais aussitôt.
 # Quand un serveur est obtenu : un « Issue » est créé (tu reçois un e-mail) et la recherche s'arrête.
 name: Chasse au serveur Oracle
@@ -166,11 +166,10 @@ jobs:
           # Les demandes sont étalées : avec A1 + Micro et une pause de 60 s, une demande toutes les 30 s.
           # Rythme auto-réglé : chaque fois qu'Oracle demande de ralentir (429), on attend 2 min (puis 4, 8…
           # jusqu'à 10 min) ET on espace durablement les demandes de 50 % (5 min au plus entre deux demandes).
-          # Après 2 h sans aucun refus, on réaccélère un peu, sans jamais dépasser le rythme de départ.
+          # On ne réaccélère jamais (choix de la personne : rester prudent).
           BASE = PAUSE / len(demandes)
           ECART = BASE
           frein = 0  # attente imposée par Oracle
-          calme = 0  # demandes d'affilée sans refus
           tour = 0
           while True:
               tour += 1
@@ -183,15 +182,9 @@ jobs:
                   except oci.exceptions.ServiceError as e:
                       if "capacity" in (e.message or "").lower():
                           frein = 0
-                          calme += 1
-                          if ECART > BASE and calme * ECART > 7200:
-                              ECART = max(BASE, ECART / 1.25)
-                              calme = 0
-                              log(f"Oracle accepte le rythme : une demande toutes les {ECART:.0f} s.")
                       elif e.status == 429:
                           frein = min(600, max(120, frein * 2))
                           ECART = min(300, ECART * 1.5)
-                          calme = 0
                           log(f"Oracle demande de ralentir : pause de {frein // 60} min, "
                               f"puis une demande toutes les {ECART:.0f} s.")
                           attente = frein
@@ -214,7 +207,7 @@ jobs:
 
       - name: Chercher un serveur
         id: chasse
-        run: python ~/chasse.py --formes A1,Micro --cle ~/cle_ssh.pub --duree-max 20700 --pause 60 --discret
+        run: python ~/chasse.py --formes A1,Micro --cle ~/cle_ssh.pub --duree-max 20700 --pause 240 --discret
 
       - name: Prévenir (Issue) et arrêter la recherche
         if: steps.chasse.outputs.obtenu || steps.chasse.outputs.deja
