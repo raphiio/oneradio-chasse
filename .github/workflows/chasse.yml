@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -210,7 +210,7 @@ jobs:
 
       - name: Chercher un serveur
         id: chasse
-        run: python ~/chasse.py --formes A1,Micro --cle ~/cle_ssh.pub --duree-max 20700 --pause 240 --discret
+        run: python ~/chasse.py --formes A1 --cle ~/cle_ssh.pub --duree-max 20700 --pause 120 --discret
 
       # Relais : dès qu'une recherche finit son temps sans résultat, elle lance la suivante elle-même,
       # sans attendre l'horloge de GitHub (qui peut avoir du retard). L'horloge reste en secours.
