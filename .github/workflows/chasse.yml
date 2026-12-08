@@ -7,7 +7,8 @@ name: Chasse au serveur Oracle
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    # Pas à l'heure pile ni à la demie : GitHub y est surchargé et saute souvent des lancements.
+    - cron: "13,43 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -190,6 +191,7 @@ jobs:
                           attente = frein
                       elif e.code == "LimitExceeded":
                           log(f"[ARRÊT] limite gratuite atteinte : {e.message}")
+                          sortie("arret", "limite")
                           sys.exit(0)
                       else:
                           log(f"[ERREUR] {e.status} {e.code} : {e.message}")
@@ -198,7 +200,8 @@ jobs:
                       log(f"[ERREUR] {e} (nouvel essai plus tard)")
                       attente = 300
                   if args.duree_max and time.time() - DEBUT + attente > args.duree_max:
-                      log(f"Toujours complet après {tour} tours : la recherche reprendra au prochain lancement.")
+                      log(f"Toujours complet après {tour} tours : relance immédiate d'une nouvelle recherche.")
+                      sortie("fin", "temps")
                       sys.exit(0)
                   time.sleep(attente)
               if tour % max(1, int(3600 // (ECART * len(demandes)))) == 1:
@@ -208,6 +211,14 @@ jobs:
       - name: Chercher un serveur
         id: chasse
         run: python ~/chasse.py --formes A1,Micro --cle ~/cle_ssh.pub --duree-max 20700 --pause 240 --discret
+
+      # Relais : dès qu'une recherche finit son temps sans résultat, elle lance la suivante elle-même,
+      # sans attendre l'horloge de GitHub (qui peut avoir du retard). L'horloge reste en secours.
+      - name: Relancer la recherche suivante
+        if: steps.chasse.outputs.fin == 'temps'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST repos/${{ github.repository }}/actions/workflows/chasse.yml/dispatches -f ref=${{ github.ref_name }}
 
       - name: Prévenir (Issue) et arrêter la recherche
         if: steps.chasse.outputs.obtenu || steps.chasse.outputs.deja
